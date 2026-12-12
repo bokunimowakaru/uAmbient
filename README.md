@@ -178,4 +178,4 @@ created_at,value
 
 ## ライセンス
 
-[MIT License](../LICENSE)  Copyright (c) 2026-2027 Wataru KUNINO
+[MIT License](./LICENSE)  Copyright (c) 2026-2027 Wataru KUNINO
