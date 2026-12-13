@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 # coding: utf-8
-
 ################################################################################
 # センサ用のウェブサービスAmbientがサービス終了したので、その代替サーバーです。
 # このスクリプトが送信するセンサ値情報を受信したセンサ値をグラフ表示します。
-# （Webブラウザで http://127.0.0.1:8081 にアクセスするとグラフ表示されます）
+# （Webブラウザで http://127.0.0.1:8080 にアクセスするとグラフ表示されます）
 #
 # WebサーバーにはPythonの標準ライブラリであるwsgirefを使用しています。
 # スクリプト単体で動作するので、Python3がインストールされていればすぐに使用できます。 
@@ -13,7 +12,7 @@
 #
 # uAmbient仕様(Ambient.io互換) ※仕様の著作権はアンビエントデータ社に帰属します。
 # - チャネルIDとライトキーを使用して、送信したセンサ値を折れ線グラフで表示します
-# - ライトキーは簡易的な認証に使用されます
+# - ライトキー(Writeキー)は簡易的な認証に使用されます
 # - 1つのチャネルIDに対して最大8個のセンサ値を送信できます
 # - その最大8個のセンサ値データは"d1"から"d8"までの名前を使用します
 # - 送信はHTTPのPOSTメソッドを使用しJSON形式で送信します
@@ -24,17 +23,21 @@
 #
 #                                          Copyright (c) 2026-2027 Wataru KUNINO
 ################################################################################
-
 # 初期設定
-HTTP_PORT = 80              # HTTP待ち受けポート番号(デフォルトは80->失敗時8081)
+HTTP_PORT = 80              # HTTP待ち受けポート番号(デフォルトは80->失敗時8080)
 SAVE_CSV = True             # CSVファイルの保存(True:保存,False:保存しない)
 HIST_BUF_N = 100            # RAM上での1センサ値あたりの履歴保持数
 DEVICE_MAX = 50             # 最大デバイス数(管理台数)
-
 # uAmbientの受信設定
-ambient_chids=[('1', '0123456789abcdef')] # 許可するチャネルIDとライトキー
+ambient_pwauth = False      # ★注意★ False:ライトキーが不一致でも許可します
+ambient_chids=[
+		('1', '0123456789abcdef'),
+		('2', '123456789abcdef0'),
+		('3', '23456789abcdef01'),
+		('4', '3456789abcdef012'),
+		('5', '456789abcdef0123')
+	]                       # 許可するチャネルIDとライトキー(Writeキー)
 ambient_ip='127.0.0.1'      # AmbientサーバーのIPアドレス
-
 import csv
 import html
 import json
@@ -45,16 +48,13 @@ from datetime import datetime
 from urllib.parse import urlparse
 from wsgiref.simple_server import make_server
 
-
 histories = {}
 data_counts = {}
 data_lock = threading.Lock()
 http_port = HTTP_PORT
 
-
 def log_filename(channel_id, data_name):
     return "log_ch{0}_{1}.csv".format(channel_id, data_name)
-
 
 def valid_number(value):
     if isinstance(value, bool):
@@ -69,7 +69,6 @@ def valid_number(value):
             return False
     return False
 
-
 def number_text(value):
     if isinstance(value, str):
         value = value.strip()
@@ -79,8 +78,27 @@ def number_text(value):
         return str(value)
     return str(value)
 
+def save_csv(channel_id, now, data):
+    if not SAVE_CSV:
+        return
+    filename = log_filename(channel_id, 0)
+    exists = os.path.isfile(filename)
+    try:
+        with open(filename, "a", encoding="utf-8", newline="") as fp:
+            writer = csv.writer(fp)
+            if not exists:
+                csv_row=["created_at"]
+                for value in data.items():
+                    csv_row.append(value[0])
+                writer.writerow(csv_row)
+            csv_row = [now.strftime("%Y/%m/%d %H:%M:%S")]
+            for d,value in data.items():
+                csv_row.append(number_text(value))
+            writer.writerow(csv_row)
+    except OSError as exc:
+        print("CSV write error:", exc, flush=True)
 
-def save_csv(channel_id, data_name, now, value):
+def save_csv_d(channel_id, data_name, now, value):
     if not SAVE_CSV:
         return
     filename = log_filename(channel_id, data_name)
@@ -94,8 +112,7 @@ def save_csv(channel_id, data_name, now, value):
     except OSError as exc:
         print("CSV write error:", exc, flush=True)
 
-
-def json_response(start_response, status, payload):
+def sens_response(start_response, status, payload):
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     start_response(status, [
         ("Content-Type", "application/json; charset=utf-8"),
@@ -104,8 +121,7 @@ def json_response(start_response, status, payload):
     ])
     return [body]
 
-
-def text_response(start_response, status, body, content_type="text/plain; charset=utf-8"):
+def webui_response(start_response, status, body, content_type="text/plain; charset=utf-8"):
     encoded = body.encode("utf-8")
     start_response(status, [
         ("Content-Type", content_type),
@@ -114,12 +130,10 @@ def text_response(start_response, status, body, content_type="text/plain; charse
     ])
     return [encoded]
 
-
 def receive_data(environ):
     content_type = environ.get("CONTENT_TYPE", "")
     if "application/json" not in content_type.lower():
         return 415, {"error": "Content-Type must be application/json"}
-
     try:
         length = int(environ.get("CONTENT_LENGTH") or "0")
     except (TypeError, ValueError):
@@ -128,7 +142,6 @@ def receive_data(environ):
         return 400, {"error": "Empty request body"}
     if length > 65536:
         return 413, {"error": "Request body too large"}
-
     try:
         body = environ["wsgi.input"].read(length)
         payload = json.loads(body.decode("utf-8"))
@@ -136,11 +149,9 @@ def receive_data(environ):
         return 400, {"error": "Invalid JSON"}
     if not isinstance(payload, dict):
         return 400, {"error": "JSON body must be an object"}
-
     write_key = payload.get("writeKey")
     if not isinstance(write_key, str):
         return 401, {"error": "writeKey is required"}
-
     path = (environ.get("PATH_INFO") or "").strip("/")
     parts = path.split("/")
     channel_id = None
@@ -148,11 +159,9 @@ def receive_data(environ):
         channel_id = parts[3]
     if channel_id is None:
         return 404, {"error": "Not Found"}
-
     allowed = dict(ambient_chids)
-    if channel_id not in allowed or write_key != allowed[channel_id]:
+    if ambient_pwauth == True and (channel_id not in allowed or write_key != allowed[channel_id]):
         return 403, {"error": "Channel ID or writeKey is invalid"}
-
     data = {}
     for i in range(1, 9):
         data_name = "d{0}".format(i)
@@ -162,7 +171,6 @@ def receive_data(environ):
             data[data_name] = payload[data_name]
     if not data:
         return 400, {"error": "At least one d1-d8 value is required"}
-
     now = datetime.now()
     with data_lock:
         if channel_id not in histories:
@@ -176,10 +184,9 @@ def receive_data(environ):
             history.append((now, value))
             while len(history) > HIST_BUF_N:
                 history.pop(0)
-
+    save_csv(channel_id, now, data)
     for data_name, value in data.items():
-        save_csv(channel_id, data_name, now, value)
-
+        save_csv_d(channel_id, data_name, now, value)
     print(
         "[POST] channel={0} time={1} data={2}".format(
             channel_id, now.isoformat(timespec="seconds"), data
@@ -187,7 +194,6 @@ def receive_data(environ):
         flush=True,
     )
     return 200, {"success": 1, "id": data_counts[channel_id]}
-
 
 def svg_line_chart(channel_id, data_name, history):
     width = 720
@@ -198,7 +204,6 @@ def svg_line_chart(channel_id, data_name, history):
     bottom = 40
     plot_width = width - left - right
     plot_height = height - top - bottom
-
     values = []
     for _, value in history:
         try:
@@ -207,14 +212,12 @@ def svg_line_chart(channel_id, data_name, history):
             pass
     if not values:
         return '<svg width="{0}" height="{1}" viewBox="0 0 {0} {1}"></svg>'.format(width, height)
-
     minimum = min(values)
     maximum = max(values)
     if minimum == maximum:
         minimum -= 1.0
         maximum += 1.0
     span = maximum - minimum
-
     points = []
     for i, (timestamp, value) in enumerate(history):
         try:
@@ -224,7 +227,6 @@ def svg_line_chart(channel_id, data_name, history):
         x = left + plot_width / 2 if len(history) == 1 else left + i * plot_width / (len(history) - 1)
         y = top + (maximum - number) * plot_height / span
         points.append("{0:.1f},{1:.1f}".format(x, y))
-
     parts = [
         '<svg width="{0}" height="{1}" viewBox="0 0 {0} {1}" role="img" '
         'aria-label="{2} {3}">'.format(
@@ -263,7 +265,6 @@ def svg_line_chart(channel_id, data_name, history):
     parts.append("</svg>")
     return "".join(parts)
 
-
 def html_page():
     with data_lock:
         channel_ids = sorted(histories)
@@ -274,7 +275,6 @@ def html_page():
             }
             for channel_id in channel_ids
         }
-
     parts = [
         '<!DOCTYPE html>',
         '<html lang="ja"><head><meta charset="utf-8">',
@@ -322,11 +322,9 @@ def html_page():
     )
     return "".join(parts)
 
-
 def wsgi_app(environ, start_response):
     method = environ.get("REQUEST_METHOD", "GET").upper()
     path = urlparse(environ.get("PATH_INFO", "") or "").path
-
     if method == "POST":
         status, payload = receive_data(environ)
         status_text = {
@@ -339,15 +337,13 @@ def wsgi_app(environ, start_response):
             415: "415 Unsupported Media Type",
             503: "503 Service Unavailable",
         }[status]
-        return json_response(start_response, status_text, payload)
-
+        return sens_response(start_response, status_text, payload)
     if method != "GET":
-        return text_response(start_response, "405 Method Not Allowed", "Method Not Allowed")
+        return webui_response(start_response, "405 Method Not Allowed", "Method Not Allowed")
     if path == "/":
-        return text_response(
+        return webui_response(
             start_response, "200 OK", html_page(), "text/html; charset=utf-8"
         )
-
     filename = path.lstrip("/")
     parts = filename.split("_")
     if len(parts) == 3 and parts[0] == "log" and parts[2].endswith(".csv"):
@@ -361,7 +357,7 @@ def wsgi_app(environ, start_response):
                     with open(disk_filename, "r", encoding="utf-8", newline="") as fp:
                         body = fp.read()
                 except OSError:
-                    return text_response(start_response, "404 Not Found", "Not Found")
+                    return webui_response(start_response, "404 Not Found", "Not Found")
                 encoded = body.encode("utf-8")
                 start_response("200 OK", [
                     ("Content-Type", "text/csv; charset=utf-8"),
@@ -369,8 +365,7 @@ def wsgi_app(environ, start_response):
                     ("Content-Length", str(len(encoded))),
                 ])
                 return [encoded]
-    return text_response(start_response, "404 Not Found", "Not Found")
-
+    return webui_response(start_response, "404 Not Found", "Not Found")
 
 def httpd(port=HTTP_PORT):
     global http_port
@@ -378,7 +373,7 @@ def httpd(port=HTTP_PORT):
         server = make_server("", port, wsgi_app)
     except (PermissionError, OSError) as exc:
         if port == 80:
-            port = 8081
+            port = 8080
             try:
                 server = make_server("", port, wsgi_app)
             except OSError:
@@ -388,7 +383,6 @@ def httpd(port=HTTP_PORT):
     http_port = port
     print("uAmbient HTTP server: http://{0}:{1}".format(ambient_ip, http_port), flush=True)
     server.serve_forever()
-
 
 def main():
     port = HTTP_PORT
@@ -403,7 +397,6 @@ def main():
             return 2
     httpd(port)
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

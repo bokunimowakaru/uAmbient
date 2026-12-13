@@ -15,12 +15,36 @@ Ambient互換のJSON形式でセンサ値を受信し、ブラウザにSVGの折
 - 受信データのCSV保存
 - CSVファイルのブラウザからのダウンロード
 
-## 動作環境
+## 構成の一例
 
-- Python 3
-- Webブラウザ
+```mermaid
+flowchart LR
+    Sensor["センサ機器"]
+    Browser["Webブラウザ<br>(クライアント)"]
 
-サーバーとブラウザは同一コンピューターでも別コンピューターでも構いません。
+    subgraph Pi["Raspberry Pi (サーバー)"]
+        direction TB
+        Receiver["センサ値受信部"]
+        Graph["グラフ化表示部"]
+
+        Receiver -->|"センサ値データ"| Graph
+    end
+
+    Sensor -->|"センサ値データ<br/>ambient.io互換方式"| Receiver
+    Browser -->|"Webアクセス"| Graph
+    Graph -->|"グラフ表示"| Browser
+```
+
+- センサ機器が Raspberry Pi にセンサ値データを送信する（ambient.io の互換方式）
+- Webブラウザで Raspberry Pi にアクセスすると、センサ値がグラフ表示される
+- 必要な機器:
+  - センサ機器: ambient.io 通信方式
+  - Raspberry Pi (サーバー) : Python 3 実行環境
+  - PC (クライアント) : 一般的なWebブラウザ(Chrome, Firefox, Edge, Safari等)
+
+サーバーとクライアントは同一機器でも別機器でも構いません。
+
+
 
 ## 起動方法
 
@@ -33,15 +57,15 @@ python3 uAmbient_srv.py
 ポート番号を指定して起動する場合は、引数にポート番号を指定します。
 
 ```sh
-python3 uAmbient_srv.py 8081
+python3 uAmbient_srv.py 8080
 ```
 
-ポート80での起動に失敗した場合は、自動的にポート8081を使用します。
+ポート80での起動に失敗した場合は、自動的にポート8080を使用します。
 
 ブラウザで次にアクセスします。
 
 ```text
-http://127.0.0.1:8081/
+http://127.0.0.1:8080/
 ```
 
 ポート80で起動できた場合は、ポート番号を省略できます。
@@ -111,7 +135,7 @@ HTTP POSTと`application/json`で、次の形式を送信します。
 curl -X POST \
   -H "Content-Type: application/json" \
   -d '{"writeKey":"0123456789abcdef","d1":25.0,"d2":60.0}' \
-  http://127.0.0.1:8081/api/v2/channels/1/data
+  http://127.0.0.1:8080/api/v2/channels/1/data
 ```
 
 成功時のレスポンス例:
